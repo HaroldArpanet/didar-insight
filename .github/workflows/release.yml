@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  test-backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: didar_insight
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r backend/requirements.txt
+      - name: Create app + platform_admin roles (mirrors deploy/postgres/init.sh)
+        env:
+          PGPASSWORD: postgres_ci
+        run: |
+          psql -h localhost -U postgres -d didar_insight -c \
+            "CREATE ROLE didar_app LOGIN PASSWORD 'app_ci' CREATEDB NOBYPASSRLS;"
+          psql -h localhost -U postgres -d didar_insight -c \
+            "CREATE ROLE didar_platform_admin LOGIN PASSWORD 'platform_ci' BYPASSRLS;"
+          psql -h localhost -U postgres -d didar_insight -c \
+            "GRANT CONNECT ON DATABASE didar_insight TO didar_app, didar_platform_admin;"
+          psql -h localhost -U postgres -d didar_insight -c \
+            "GRANT USAGE, CREATE ON SCHEMA public TO didar_app;"
+      - name: Run tests
+        working-directory: backend
+        env:
+          DJANGO_SECRET_KEY: ci-secret-key
+          POSTGRES_DB: didar_insight
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: 5432
+          POSTGRES_APP_USER: didar_app
+          POSTGRES_APP_PASSWORD: app_ci
+          POSTGRES_PLATFORM_ADMIN_USER: didar_platform_admin
+          POSTGRES_PLATFORM_ADMIN_PASSWORD: platform_ci
+          DJANGO_SKIP_LLM_STARTUP_CHECK: "1"
+        run: python -m pytest -q
+
+  build-and-push:
+    needs: test-backend
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Docker registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.DOCKER_REGISTRY_URL }}
+          username: ${{ secrets.DOCKER_REGISTRY_USERNAME }}
+          password: ${{ secrets.DOCKER_REGISTRY_PASSWORD }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: backend
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_REGISTRY_URL }}/didar-insight-backend:${{ env.IMAGE_TAG }}
+            ${{ secrets.DOCKER_REGISTRY_URL }}/didar-insight-backend:latest
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: frontend
+          file: frontend/Dockerfile.prod
+          push: true
+          build-args: |
+            VITE_API_BASE_URL=${{ vars.VITE_API_BASE_URL }}
+          tags: |
+            ${{ secrets.DOCKER_REGISTRY_URL }}/didar-insight-frontend:${{ env.IMAGE_TAG }}
+            ${{ secrets.DOCKER_REGISTRY_URL }}/didar-insight-frontend:latest
+
+  # Deployment (docker compose -f deploy/docker-compose.prod.yml pull && up -d on the
+  # target host) is deliberately left as a manual/documented step, not automated here —
+  # this repo doesn't know the target host's access model (SSH key, Tailscale, etc.).
+  # See docs/architecture/ for the deploy runbook.
