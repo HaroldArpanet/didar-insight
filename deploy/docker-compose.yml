@@ -1,0 +1,145 @@
+name: didar-insight
+
+x-backend-env: &backend-env
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+  DJANGO_DEBUG: ${DJANGO_DEBUG}
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
+  DJANGO_SETTINGS_MODULE: ${DJANGO_SETTINGS_MODULE}
+  POSTGRES_DB: ${POSTGRES_DB}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  POSTGRES_APP_USER: ${POSTGRES_APP_USER}
+  POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD}
+  POSTGRES_PLATFORM_ADMIN_USER: ${POSTGRES_PLATFORM_ADMIN_USER}
+  POSTGRES_PLATFORM_ADMIN_PASSWORD: ${POSTGRES_PLATFORM_ADMIN_PASSWORD}
+  REDIS_URL: ${REDIS_URL}
+  CELERY_BROKER_URL: ${CELERY_BROKER_URL}
+  CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+  ANTHROPIC_MODEL: ${ANTHROPIC_MODEL}
+  LLM_RUNTIME_PROVIDER: ${LLM_RUNTIME_PROVIDER}
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+  DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL}
+  DEEPSEEK_MODEL: ${DEEPSEEK_MODEL}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+  OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL}
+  OPENROUTER_MODEL: ${OPENROUTER_MODEL}
+  LLM_SOCKS_PROXY_URL: ${LLM_SOCKS_PROXY_URL}
+  LLM_PROXY_ENABLED: ${LLM_PROXY_ENABLED}
+  SUPERSET_URL: ${SUPERSET_URL}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD}
+      POSTGRES_PLATFORM_ADMIN_PASSWORD: ${POSTGRES_PLATFORM_ADMIN_PASSWORD}
+    volumes:
+      - didar_postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    networks: [didar_internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks: [didar_internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ../backend
+    restart: unless-stopped
+    command: ["python", "manage.py", "runserver", "0.0.0.0:8000"]
+    environment: *backend-env
+    volumes:
+      - ../backend:/app
+      - ../DATASET.xlsx:/data/DATASET.xlsx:ro
+      - ../METADATA.xlsx:/data/METADATA.xlsx:ro
+      - didar_media_data:/app/media
+    ports:
+      - "127.0.0.1:8010:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [didar_internal, didar_egress]
+
+  celery_worker:
+    build:
+      context: ../backend
+    restart: unless-stopped
+    command: ["celery", "-A", "config", "worker", "-l", "info", "--concurrency=2"]
+    environment:
+      <<: *backend-env
+      SKIP_MIGRATE: "1"
+    volumes:
+      - ../backend:/app
+      - didar_media_data:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    networks: [didar_internal, didar_egress]
+
+  celery_beat:
+    build:
+      context: ../backend
+    restart: unless-stopped
+    command: ["celery", "-A", "config", "beat", "-l", "info"]
+    environment:
+      <<: *backend-env
+      SKIP_MIGRATE: "1"
+    volumes:
+      - ../backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    networks: [didar_internal, didar_egress]
+
+  frontend:
+    build:
+      context: ../frontend
+    restart: unless-stopped
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL}
+    volumes:
+      - ../frontend:/app
+      - /app/node_modules
+    ports:
+      - "127.0.0.1:5173:5173"
+    depends_on:
+      - backend
+    networks: [didar_internal]
+
+networks:
+  didar_internal:
+    driver: bridge
+  # Separate egress-capable network reserved for services that must reach the
+  # DeepSeek/OpenRouter APIs through the host SOCKS proxy at 172.17.0.1:10809.
+  didar_egress:
+    driver: bridge
+
+volumes:
+  didar_postgres_data:
+  didar_media_data:

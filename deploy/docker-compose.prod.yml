@@ -1,0 +1,134 @@
+name: didar-insight
+
+x-backend-env: &backend-env
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+  DJANGO_DEBUG: "0"
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
+  DJANGO_SETTINGS_MODULE: ${DJANGO_SETTINGS_MODULE}
+  POSTGRES_DB: ${POSTGRES_DB}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  POSTGRES_APP_USER: ${POSTGRES_APP_USER}
+  POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD}
+  POSTGRES_PLATFORM_ADMIN_USER: ${POSTGRES_PLATFORM_ADMIN_USER}
+  POSTGRES_PLATFORM_ADMIN_PASSWORD: ${POSTGRES_PLATFORM_ADMIN_PASSWORD}
+  REDIS_URL: ${REDIS_URL}
+  CELERY_BROKER_URL: ${CELERY_BROKER_URL}
+  CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+  ANTHROPIC_MODEL: ${ANTHROPIC_MODEL}
+  LLM_RUNTIME_PROVIDER: ${LLM_RUNTIME_PROVIDER}
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+  DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL}
+  DEEPSEEK_MODEL: ${DEEPSEEK_MODEL}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+  OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL}
+  OPENROUTER_MODEL: ${OPENROUTER_MODEL}
+  LLM_SOCKS_PROXY_URL: ${LLM_SOCKS_PROXY_URL}
+  LLM_PROXY_ENABLED: ${LLM_PROXY_ENABLED}
+  SUPERSET_URL: ${SUPERSET_URL}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD}
+      POSTGRES_PLATFORM_ADMIN_PASSWORD: ${POSTGRES_PLATFORM_ADMIN_PASSWORD}
+    volumes:
+      - didar_postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    networks: [didar_internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks: [didar_internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    image: ${DOCKER_REGISTRY_URL}/didar-insight-backend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    command: ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "4"]
+    environment: *backend-env
+    volumes:
+      - didar_media_data:/app/media
+      - didar_static_data:/app/staticfiles
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [didar_internal, didar_egress]
+
+  celery_worker:
+    image: ${DOCKER_REGISTRY_URL}/didar-insight-backend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    command: ["celery", "-A", "config", "worker", "-l", "info", "--concurrency=4"]
+    environment:
+      <<: *backend-env
+      SKIP_MIGRATE: "1"
+    volumes:
+      - didar_media_data:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [didar_internal, didar_egress]
+
+  celery_beat:
+    image: ${DOCKER_REGISTRY_URL}/didar-insight-backend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    command: ["celery", "-A", "config", "beat", "-l", "info"]
+    environment:
+      <<: *backend-env
+      SKIP_MIGRATE: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [didar_internal, didar_egress]
+
+  frontend:
+    image: ${DOCKER_REGISTRY_URL}/didar-insight-frontend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    networks: [didar_internal]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    volumes:
+      - ./nginx/nginx.prod.conf:/etc/nginx/conf.d/default.conf:ro
+      - didar_static_data:/app/staticfiles:ro
+      - didar_media_data:/app/media:ro
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      - backend
+      - frontend
+    networks: [didar_internal]
+
+networks:
+  didar_internal:
+    driver: bridge
+  didar_egress:
+    driver: bridge
+
+volumes:
+  didar_postgres_data:
+  didar_media_data:
+  didar_static_data:
