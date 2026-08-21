@@ -1,0 +1,53 @@
+# Optional add-on — Superset as an ENHANCEMENT layer on top of the native
+# results browser (apps.analytics + frontend ResultsBrowserPage), which is
+# the primary, always-demoable surface per section 5 of the master spec.
+# Run alongside the main stack:
+#   docker compose -f deploy/docker-compose.yml -f deploy/superset/docker-compose.superset.yml up -d
+#
+# Status: scaffold only in this build — see docs/architecture/analytics.md
+# "known limitations" for exactly what's wired vs. not (per-org RLS rules,
+# dynamic dashboard generation via the Superset API from a rule set's output
+# schema). The native results browser does not depend on this being deployed.
+name: didar-insight
+
+services:
+  superset:
+    image: apache/superset:3.1.0
+    restart: unless-stopped
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      DATABASE_DIALECT: postgresql
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 5432
+      DATABASE_DB: ${POSTGRES_DB}
+      DATABASE_USER: ${POSTGRES_PLATFORM_ADMIN_USER}
+      DATABASE_PASSWORD: ${POSTGRES_PLATFORM_ADMIN_PASSWORD}
+    volumes:
+      - ./superset_config.py:/app/pythonpath/superset_config.py:ro
+      - didar_superset_home:/app/superset_home
+    ports:
+      - "127.0.0.1:8088:8088"
+    networks: [didar_internal]
+    depends_on:
+      - superset-init
+
+  superset-init:
+    image: apache/superset:3.1.0
+    entrypoint: /app/docker/docker-init.sh
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      ADMIN_USERNAME: ${SUPERSET_ADMIN_USERNAME}
+      ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD}
+      ADMIN_EMAIL: admin@example.com
+    volumes:
+      - ./superset_config.py:/app/pythonpath/superset_config.py:ro
+      - didar_superset_home:/app/superset_home
+    networks: [didar_internal]
+
+networks:
+  didar_internal:
+    external: true
+    name: didar-insight_didar_internal
+
+volumes:
+  didar_superset_home:
